@@ -1,6 +1,6 @@
 use ratatui::{
     Frame,
-    layout::{Constraint, Layout, Rect},
+    layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState},
@@ -8,6 +8,19 @@ use ratatui::{
 use std::collections::HashSet;
 
 use crate::octavia::*;
+
+/// Identifies which resource a tree line corresponds to
+#[derive(Debug, Clone)]
+pub enum ResourceRef {
+    LoadBalancer(String),          // lb_id
+    Listener(String),              // listener_id
+    Pool(String),                  // pool_id
+    Member(String, String),        // pool_id, member_id
+    HealthMonitor(String),         // hm_id
+    L7Policy(String),              // policy_id
+    L7Rule(String, String),        // policy_id, rule_id
+    Amphora(String),               // amphora_id
+}
 
 fn status_color(status: &str) -> Color {
     match status {
@@ -177,7 +190,9 @@ impl StatusFilter {
 
 pub struct AppState {
     pub tree_lines: Vec<Line<'static>>,
+    pub line_resources: Vec<Option<ResourceRef>>,
     pub scroll_offset: u16,
+    pub selected_line: usize,
     pub last_update: String,
     pub error: Option<String>,
     pub poll_count: u64,
@@ -196,6 +211,9 @@ pub struct AppState {
     pub prev_tree_lines: Vec<String>,
     pub changed_line_indices: HashSet<usize>,
     pub change_highlight_remaining: u8,
+    pub detail_open: bool,
+    pub detail_scroll: u16,
+    pub detail_lines: Vec<Line<'static>>,
 }
 
 impl AppState {
@@ -205,7 +223,9 @@ impl AppState {
                 "  Loading...",
                 Style::default().fg(Color::DarkGray),
             ))],
+            line_resources: vec![None],
             scroll_offset: 0,
+            selected_line: 0,
             last_update: String::new(),
             error: None,
             poll_count: 0,
@@ -224,7 +244,49 @@ impl AppState {
             prev_tree_lines: Vec::new(),
             changed_line_indices: HashSet::new(),
             change_highlight_remaining: 0,
+            detail_open: false,
+            detail_scroll: 0,
+            detail_lines: Vec::new(),
         }
+    }
+
+    pub fn move_selection_up(&mut self) {
+        if self.selected_line > 0 {
+            self.selected_line -= 1;
+            self.ensure_visible();
+        }
+    }
+
+    pub fn move_selection_down(&mut self) {
+        if self.selected_line + 1 < self.tree_lines.len() {
+            self.selected_line += 1;
+            self.ensure_visible();
+        }
+    }
+
+    fn ensure_visible(&mut self) {
+        let sel = self.selected_line as u16;
+        if sel < self.scroll_offset {
+            self.scroll_offset = sel;
+        }
+        // visible height is not known here, will be clamped in render_tree
+    }
+
+    pub fn clamp_selection(&mut self) {
+        if !self.tree_lines.is_empty() && self.selected_line >= self.tree_lines.len() {
+            self.selected_line = self.tree_lines.len() - 1;
+        }
+    }
+
+    pub fn selected_resource(&self) -> Option<&ResourceRef> {
+        self.line_resources.get(self.selected_line)?.as_ref()
+    }
+
+    pub fn rebuild_tree(&mut self, state: &OctaviaState) {
+        let (lines, refs) = build_tree(state, self);
+        self.tree_lines = lines;
+        self.line_resources = refs;
+        self.clamp_selection();
     }
 
     /// Detect lines that changed between refreshes and mark for highlighting
@@ -279,15 +341,17 @@ impl AppState {
     }
 }
 
-pub fn build_tree(state: &OctaviaState, app: &AppState) -> Vec<Line<'static>> {
+pub fn build_tree(state: &OctaviaState, app: &AppState) -> (Vec<Line<'static>>, Vec<Option<ResourceRef>>) {
     let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut refs: Vec<Option<ResourceRef>> = Vec::new();
 
     if state.loadbalancers.is_empty() {
         lines.push(Line::from(Span::styled(
             "  No load balancers found.",
             Style::default().fg(Color::DarkGray),
         )));
-        return lines;
+        refs.push(None);
+        return (lines, refs);
     }
 
     // Quota summary if enabled
@@ -323,7 +387,9 @@ pub fn build_tree(state: &OctaviaState, app: &AppState) -> Vec<Line<'static>> {
                 ));
             }
             lines.push(Line::from(qspans));
+            refs.push(None);
             lines.push(Line::from(""));
+            refs.push(None);
         }
     }
 
@@ -397,9 +463,11 @@ pub fn build_tree(state: &OctaviaState, app: &AppState) -> Vec<Line<'static>> {
         }
 
         lines.push(Line::from(spans));
+        refs.push(Some(ResourceRef::LoadBalancer(lb.id.clone())));
 
         if is_collapsed {
             lines.push(Line::from(""));
+            refs.push(None);
             continue;
         }
 
@@ -472,6 +540,7 @@ pub fn build_tree(state: &OctaviaState, app: &AppState) -> Vec<Line<'static>> {
                     }
                 }
                 lines.push(Line::from(spans));
+                refs.push(Some(ResourceRef::Amphora(amp.id.clone())));
             }
         }
 
@@ -533,6 +602,7 @@ pub fn build_tree(state: &OctaviaState, app: &AppState) -> Vec<Line<'static>> {
                 }
             }
             lines.push(Line::from(spans));
+            refs.push(Some(ResourceRef::Listener(listener.id.clone())));
 
             // L7 Policies for this listener
             let listener_policies: Vec<&L7Policy> = state
@@ -606,6 +676,7 @@ pub fn build_tree(state: &OctaviaState, app: &AppState) -> Vec<Line<'static>> {
                     ));
                 }
                 lines.push(Line::from(spans));
+                refs.push(Some(ResourceRef::L7Policy(policy.id.clone())));
 
                 // L7 rules
                 let rules = state
@@ -653,6 +724,7 @@ pub fn build_tree(state: &OctaviaState, app: &AppState) -> Vec<Line<'static>> {
                         ),
                     ];
                     lines.push(Line::from(spans));
+                    refs.push(Some(ResourceRef::L7Rule(policy.id.clone(), rule.id.clone())));
                 }
 
                 // Redirect pool as sub-tree of the policy
@@ -660,6 +732,7 @@ pub fn build_tree(state: &OctaviaState, app: &AppState) -> Vec<Line<'static>> {
                     if let Some(rpool) = state.pools.iter().find(|p| &p.id == rpool_id) {
                         render_pool(
                             &mut lines,
+                            &mut refs,
                             rpool,
                             state,
                             &format!("{}{}", li_continuation, p_cont),
@@ -671,7 +744,7 @@ pub fn build_tree(state: &OctaviaState, app: &AppState) -> Vec<Line<'static>> {
 
             // Default pool
             if let Some(pool) = default_pool {
-                render_pool(&mut lines, pool, state, li_continuation, true);
+                render_pool(&mut lines, &mut refs, pool, state, li_continuation, true);
             }
         }
 
@@ -690,6 +763,7 @@ pub fn build_tree(state: &OctaviaState, app: &AppState) -> Vec<Line<'static>> {
         for (idx, pool) in orphan_pools.iter().enumerate() {
             render_pool(
                 &mut lines,
+                &mut refs,
                 pool,
                 state,
                 "  ",
@@ -698,9 +772,10 @@ pub fn build_tree(state: &OctaviaState, app: &AppState) -> Vec<Line<'static>> {
         }
 
         lines.push(Line::from(""));
+        refs.push(None);
     }
 
-    lines
+    (lines, refs)
 }
 
 fn lb_matches_search(lb: &LoadBalancer, state: &OctaviaState, query: &str) -> bool {
@@ -767,6 +842,7 @@ fn lb_matches_search(lb: &LoadBalancer, state: &OctaviaState, query: &str) -> bo
 
 fn render_pool(
     lines: &mut Vec<Line<'static>>,
+    refs: &mut Vec<Option<ResourceRef>>,
     pool: &Pool,
     state: &OctaviaState,
     indent: &str,
@@ -803,6 +879,7 @@ fn render_pool(
         spans.push(dim(&format!("  persist={}", sp.persistence_type)));
     }
     lines.push(Line::from(spans));
+    refs.push(Some(ResourceRef::Pool(pool.id.clone())));
 
     // Health monitor
     if let Some(hm_id) = &pool.healthmonitor_id {
@@ -851,6 +928,7 @@ fn render_pool(
                 ),
             ];
             lines.push(Line::from(spans));
+            refs.push(Some(ResourceRef::HealthMonitor(hm.id.clone())));
         }
     }
 
@@ -905,6 +983,7 @@ fn render_pool(
         ));
         spans.push(admin_state_indicator(member.admin_state_up));
         lines.push(Line::from(spans));
+        refs.push(Some(ResourceRef::Member(pool.id.clone(), member.id.clone())));
     }
 }
 
@@ -937,7 +1016,19 @@ pub fn render(f: &mut Frame, app: &mut AppState) {
         chunk_idx += 1;
     }
 
-    render_tree(f, app, chunks[chunk_idx]);
+    // Split horizontally if detail pane is open
+    let tree_chunk = chunks[chunk_idx];
+    if app.detail_open {
+        let h_split = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(tree_chunk);
+
+        render_tree(f, app, h_split[0]);
+        render_detail_pane(f, app, h_split[1]);
+    } else {
+        render_tree(f, app, tree_chunk);
+    }
     chunk_idx += 1;
 
     if app.show_log {
@@ -1012,14 +1103,28 @@ fn render_tree(f: &mut Frame, app: &mut AppState, area: Rect) {
         app.scroll_offset = 0;
     }
 
-    // Apply diff highlighting
+    // Ensure selected line is visible
+    let sel = app.selected_line as u16;
+    if sel < app.scroll_offset {
+        app.scroll_offset = sel;
+    } else if visible > 0 && sel >= app.scroll_offset + visible {
+        app.scroll_offset = sel - visible + 1;
+    }
+
+    // Apply diff highlighting and selection highlight
     let highlight_active = app.change_highlight_remaining > 0;
     let display_lines: Vec<Line> = app
         .tree_lines
         .iter()
         .enumerate()
         .map(|(i, line)| {
-            if highlight_active && app.changed_line_indices.contains(&i) {
+            if i == app.selected_line {
+                let mut new_line = line.clone();
+                new_line = new_line.style(
+                    Style::default().bg(Color::Rgb(40, 50, 70)),
+                );
+                new_line
+            } else if highlight_active && app.changed_line_indices.contains(&i) {
                 let mut new_line = line.clone();
                 new_line = new_line.style(
                     Style::default().bg(Color::Rgb(50, 50, 20)),
@@ -1168,9 +1273,309 @@ fn render_status_bar(f: &mut Frame, app: &AppState, area: Rect) {
     f.render_widget(bar, area);
 }
 
+fn render_detail_pane(f: &mut Frame, app: &mut AppState, area: Rect) {
+    let block = Block::default()
+        .borders(Borders::LEFT)
+        .title(" Detail (Esc to close, PgUp/PgDn to scroll) ")
+        .style(Style::default().fg(Color::DarkGray));
+
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let total = app.detail_lines.len() as u16;
+    let visible = inner.height;
+
+    if total > visible {
+        app.detail_scroll = app.detail_scroll.min(total.saturating_sub(visible));
+    } else {
+        app.detail_scroll = 0;
+    }
+
+    let paragraph = Paragraph::new(app.detail_lines.clone())
+        .scroll((app.detail_scroll, 0));
+    f.render_widget(paragraph, inner);
+
+    if total > visible {
+        let mut scrollbar_state = ScrollbarState::new(total as usize)
+            .position(app.detail_scroll as usize)
+            .viewport_content_length(visible as usize);
+
+        f.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight),
+            inner,
+            &mut scrollbar_state,
+        );
+    }
+}
+
+fn detail_kv(key: &str, value: &str) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(
+            format!("  {:<24} ", key),
+            Style::default().fg(Color::DarkGray),
+        ),
+        Span::styled(value.to_string(), Style::default().fg(Color::White)),
+    ])
+}
+
+fn detail_header(title: &str) -> Line<'static> {
+    Line::from(Span::styled(
+        format!(" {}", title),
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    ))
+}
+
+fn opt_str(v: &Option<String>) -> String {
+    v.as_deref().unwrap_or("-").to_string()
+}
+
+pub fn build_detail_lines(resource: &ResourceRef, state: &OctaviaState) -> Vec<Line<'static>> {
+    let mut lines = Vec::new();
+
+    match resource {
+        ResourceRef::LoadBalancer(id) => {
+            if let Some(lb) = state.loadbalancers.iter().find(|l| &l.id == id) {
+                lines.push(detail_header("Load Balancer"));
+                lines.push(Line::from(""));
+                lines.push(detail_kv("id", &lb.id));
+                lines.push(detail_kv("name", &opt_str(&lb.name)));
+                lines.push(detail_kv("description", &opt_str(&lb.description)));
+                lines.push(detail_kv("provisioning_status", &lb.provisioning_status));
+                lines.push(detail_kv("operating_status", &lb.operating_status));
+                lines.push(detail_kv("admin_state_up", &lb.admin_state_up.to_string()));
+                lines.push(detail_kv("vip_address", &opt_str(&lb.vip_address)));
+                lines.push(detail_kv("vip_network_id", &opt_str(&lb.vip_network_id)));
+                lines.push(detail_kv("vip_subnet_id", &opt_str(&lb.vip_subnet_id)));
+                lines.push(detail_kv("provider", &opt_str(&lb.provider)));
+                lines.push(detail_kv("flavor_id", &opt_str(&lb.flavor_id)));
+                if let Some(fid) = &lb.flavor_id {
+                    if let Some(flavor) = state.flavors.get(fid) {
+                        lines.push(detail_kv("flavor_name", &flavor.name));
+                    }
+                }
+                lines.push(detail_kv("availability_zone", &opt_str(&lb.availability_zone)));
+                if let Some(listeners) = &lb.listeners {
+                    lines.push(detail_kv("listeners", &format!("{} attached", listeners.len())));
+                }
+                if let Some(pools) = &lb.pools {
+                    lines.push(detail_kv("pools", &format!("{} attached", pools.len())));
+                }
+                if let Some(stats) = state.lb_stats.get(id) {
+                    lines.push(Line::from(""));
+                    lines.push(detail_header("Statistics"));
+                    lines.push(Line::from(""));
+                    lines.push(detail_kv("bytes_in", &format_bytes(stats.bytes_in)));
+                    lines.push(detail_kv("bytes_out", &format_bytes(stats.bytes_out)));
+                    lines.push(detail_kv("active_connections", &stats.active_connections.to_string()));
+                    lines.push(detail_kv("total_connections", &stats.total_connections.to_string()));
+                    lines.push(detail_kv("request_errors", &stats.request_errors.to_string()));
+                }
+            }
+        }
+        ResourceRef::Listener(id) => {
+            if let Some(lis) = state.listeners.iter().find(|l| &l.id == id) {
+                lines.push(detail_header("Listener"));
+                lines.push(Line::from(""));
+                lines.push(detail_kv("id", &lis.id));
+                lines.push(detail_kv("name", &opt_str(&lis.name)));
+                lines.push(detail_kv("description", &opt_str(&lis.description)));
+                lines.push(detail_kv("protocol", &lis.protocol));
+                lines.push(detail_kv("protocol_port", &lis.protocol_port.to_string()));
+                lines.push(detail_kv("provisioning_status", &lis.provisioning_status));
+                lines.push(detail_kv("operating_status", &lis.operating_status));
+                lines.push(detail_kv("admin_state_up", &lis.admin_state_up.to_string()));
+                lines.push(detail_kv("default_pool_id", &opt_str(&lis.default_pool_id)));
+                if let Some(limit) = lis.connection_limit {
+                    lines.push(detail_kv("connection_limit", &limit.to_string()));
+                }
+                if let Some(t) = lis.timeout_client_data {
+                    lines.push(detail_kv("timeout_client_data", &format!("{}ms", t)));
+                }
+                if let Some(t) = lis.timeout_member_connect {
+                    lines.push(detail_kv("timeout_member_connect", &format!("{}ms", t)));
+                }
+                if let Some(t) = lis.timeout_member_data {
+                    lines.push(detail_kv("timeout_member_data", &format!("{}ms", t)));
+                }
+                if let Some(headers) = &lis.insert_headers {
+                    for (k, v) in headers {
+                        lines.push(detail_kv(&format!("header: {}", k), v));
+                    }
+                }
+                if let Some(cidrs) = &lis.allowed_cidrs {
+                    if !cidrs.is_empty() {
+                        lines.push(detail_kv("allowed_cidrs", &cidrs.join(", ")));
+                    }
+                }
+                if let Some(stats) = state.listener_stats.get(id) {
+                    lines.push(Line::from(""));
+                    lines.push(detail_header("Statistics"));
+                    lines.push(Line::from(""));
+                    lines.push(detail_kv("bytes_in", &format_bytes(stats.bytes_in)));
+                    lines.push(detail_kv("bytes_out", &format_bytes(stats.bytes_out)));
+                    lines.push(detail_kv("active_connections", &stats.active_connections.to_string()));
+                    lines.push(detail_kv("total_connections", &stats.total_connections.to_string()));
+                    lines.push(detail_kv("request_errors", &stats.request_errors.to_string()));
+                }
+            }
+        }
+        ResourceRef::Pool(id) => {
+            if let Some(pool) = state.pools.iter().find(|p| &p.id == id) {
+                lines.push(detail_header("Pool"));
+                lines.push(Line::from(""));
+                lines.push(detail_kv("id", &pool.id));
+                lines.push(detail_kv("name", &opt_str(&pool.name)));
+                lines.push(detail_kv("description", &opt_str(&pool.description)));
+                lines.push(detail_kv("protocol", &pool.protocol));
+                lines.push(detail_kv("lb_algorithm", &pool.lb_algorithm));
+                lines.push(detail_kv("provisioning_status", &pool.provisioning_status));
+                lines.push(detail_kv("operating_status", &pool.operating_status));
+                lines.push(detail_kv("admin_state_up", &pool.admin_state_up.to_string()));
+                lines.push(detail_kv("healthmonitor_id", &opt_str(&pool.healthmonitor_id)));
+                if let Some(sp) = &pool.session_persistence {
+                    lines.push(detail_kv("session_persistence", &sp.persistence_type));
+                    if let Some(cn) = &sp.cookie_name {
+                        lines.push(detail_kv("cookie_name", cn));
+                    }
+                }
+                if let Some(members) = state.members.get(id) {
+                    lines.push(detail_kv("members", &format!("{} attached", members.len())));
+                }
+            }
+        }
+        ResourceRef::Member(pool_id, member_id) => {
+            if let Some(members) = state.members.get(pool_id) {
+                if let Some(m) = members.iter().find(|m| &m.id == member_id) {
+                    lines.push(detail_header("Member"));
+                    lines.push(Line::from(""));
+                    lines.push(detail_kv("id", &m.id));
+                    lines.push(detail_kv("name", &opt_str(&m.name)));
+                    lines.push(detail_kv("address", &m.address));
+                    lines.push(detail_kv("protocol_port", &m.protocol_port.to_string()));
+                    lines.push(detail_kv("weight", &m.weight.unwrap_or(1).to_string()));
+                    lines.push(detail_kv("provisioning_status", &m.provisioning_status));
+                    lines.push(detail_kv("operating_status", &m.operating_status));
+                    lines.push(detail_kv("admin_state_up", &m.admin_state_up.to_string()));
+                    lines.push(detail_kv("subnet_id", &opt_str(&m.subnet_id)));
+                    if let Some(addr) = &m.monitor_address {
+                        lines.push(detail_kv("monitor_address", addr));
+                    }
+                    if let Some(port) = m.monitor_port {
+                        lines.push(detail_kv("monitor_port", &port.to_string()));
+                    }
+                    lines.push(detail_kv("backup", &m.backup.unwrap_or(false).to_string()));
+                    lines.push(detail_kv("pool_id", pool_id));
+                }
+            }
+        }
+        ResourceRef::HealthMonitor(id) => {
+            if let Some(hm) = state.healthmonitors.iter().find(|h| &h.id == id) {
+                lines.push(detail_header("Health Monitor"));
+                lines.push(Line::from(""));
+                lines.push(detail_kv("id", &hm.id));
+                lines.push(detail_kv("name", &opt_str(&hm.name)));
+                lines.push(detail_kv("type", &hm.r#type));
+                lines.push(detail_kv("delay", &format!("{}s", hm.delay)));
+                lines.push(detail_kv("timeout", &format!("{}s", hm.timeout)));
+                lines.push(detail_kv("max_retries", &hm.max_retries.to_string()));
+                if let Some(mrd) = hm.max_retries_down {
+                    lines.push(detail_kv("max_retries_down", &mrd.to_string()));
+                }
+                lines.push(detail_kv("provisioning_status", &hm.provisioning_status));
+                lines.push(detail_kv("operating_status", &hm.operating_status));
+                lines.push(detail_kv("admin_state_up", &hm.admin_state_up.to_string()));
+                if let Some(method) = &hm.http_method {
+                    lines.push(detail_kv("http_method", method));
+                }
+                if let Some(path) = &hm.url_path {
+                    lines.push(detail_kv("url_path", path));
+                }
+                if let Some(codes) = &hm.expected_codes {
+                    lines.push(detail_kv("expected_codes", codes));
+                }
+            }
+        }
+        ResourceRef::L7Policy(id) => {
+            if let Some(p) = state.l7policies.iter().find(|p| &p.id == id) {
+                lines.push(detail_header("L7 Policy"));
+                lines.push(Line::from(""));
+                lines.push(detail_kv("id", &p.id));
+                lines.push(detail_kv("name", &opt_str(&p.name)));
+                lines.push(detail_kv("description", &opt_str(&p.description)));
+                lines.push(detail_kv("action", &p.action));
+                lines.push(detail_kv("position", &p.position.to_string()));
+                lines.push(detail_kv("provisioning_status", &p.provisioning_status));
+                lines.push(detail_kv("operating_status", &p.operating_status));
+                lines.push(detail_kv("admin_state_up", &p.admin_state_up.to_string()));
+                lines.push(detail_kv("listener_id", &opt_str(&p.listener_id)));
+                lines.push(detail_kv("redirect_pool_id", &opt_str(&p.redirect_pool_id)));
+                lines.push(detail_kv("redirect_url", &opt_str(&p.redirect_url)));
+                lines.push(detail_kv("redirect_prefix", &opt_str(&p.redirect_prefix)));
+                if let Some(code) = p.redirect_http_code {
+                    lines.push(detail_kv("redirect_http_code", &code.to_string()));
+                }
+                if let Some(rules) = &p.rules {
+                    lines.push(detail_kv("rules", &format!("{} attached", rules.len())));
+                }
+            }
+        }
+        ResourceRef::L7Rule(policy_id, rule_id) => {
+            if let Some(rules) = state.l7rules.get(policy_id) {
+                if let Some(r) = rules.iter().find(|r| &r.id == rule_id) {
+                    lines.push(detail_header("L7 Rule"));
+                    lines.push(Line::from(""));
+                    lines.push(detail_kv("id", &r.id));
+                    lines.push(detail_kv("type", &r.r#type));
+                    lines.push(detail_kv("compare_type", &r.compare_type));
+                    lines.push(detail_kv("key", &opt_str(&r.key)));
+                    lines.push(detail_kv("value", &r.value));
+                    lines.push(detail_kv("invert", &r.invert.to_string()));
+                    lines.push(detail_kv("provisioning_status", &r.provisioning_status));
+                    lines.push(detail_kv("operating_status", &r.operating_status));
+                    lines.push(detail_kv("admin_state_up", &r.admin_state_up.to_string()));
+                    lines.push(detail_kv("policy_id", policy_id));
+                }
+            }
+        }
+        ResourceRef::Amphora(id) => {
+            if let Some(amp) = state.amphorae.iter().find(|a| &a.id == id) {
+                lines.push(detail_header("Amphora"));
+                lines.push(Line::from(""));
+                lines.push(detail_kv("id", &amp.id));
+                lines.push(detail_kv("status", &amp.status));
+                lines.push(detail_kv("role", &opt_str(&amp.role)));
+                lines.push(detail_kv("loadbalancer_id", &opt_str(&amp.loadbalancer_id)));
+                lines.push(detail_kv("compute_id", &opt_str(&amp.compute_id)));
+                lines.push(detail_kv("lb_network_ip", &opt_str(&amp.lb_network_ip)));
+                lines.push(detail_kv("ha_ip", &opt_str(&amp.ha_ip)));
+                lines.push(detail_kv("vrrp_ip", &opt_str(&amp.vrrp_ip)));
+                lines.push(detail_kv("ha_port_id", &opt_str(&amp.ha_port_id)));
+                lines.push(detail_kv("vrrp_port_id", &opt_str(&amp.vrrp_port_id)));
+                lines.push(detail_kv("cached_zone", &opt_str(&amp.cached_zone)));
+                lines.push(detail_kv("image_id", &opt_str(&amp.image_id)));
+                lines.push(detail_kv("compute_flavor", &opt_str(&amp.compute_flavor)));
+                if let Some(stats) = state.amphora_stats.get(id) {
+                    lines.push(Line::from(""));
+                    lines.push(detail_header("Statistics"));
+                    lines.push(Line::from(""));
+                    lines.push(detail_kv("bytes_in", &format_bytes(stats.bytes_in)));
+                    lines.push(detail_kv("bytes_out", &format_bytes(stats.bytes_out)));
+                    lines.push(detail_kv("active_connections", &stats.active_connections.to_string()));
+                    lines.push(detail_kv("total_connections", &stats.total_connections.to_string()));
+                    lines.push(detail_kv("request_errors", &stats.request_errors.to_string()));
+                }
+            }
+        }
+    }
+
+    lines
+}
+
 fn render_help_overlay(f: &mut Frame, area: Rect) {
     let help_width = 56u16;
-    let help_height = 28u16;
+    let help_height = 30u16;
     let x = area.width.saturating_sub(help_width) / 2;
     let y = area.height.saturating_sub(help_height) / 2;
     let help_area = Rect::new(x, y, help_width.min(area.width), help_height.min(area.height));
@@ -1204,6 +1609,8 @@ fn render_help_overlay(f: &mut Frame, area: Rect) {
         Line::from(vec![bar_key("  f         "), bar_span("Cycle status filter")]),
         Line::from(vec![bar_key("  c         "), bar_span("Collapse/expand all LBs")]),
         Line::from(vec![bar_key("  Space     "), bar_span("Collapse/expand focused LB")]),
+        Line::from(vec![bar_key("  Enter     "), bar_span("Open detail pane")]),
+        Line::from(vec![bar_key("  Q         "), bar_span("Toggle quota display")]),
         Line::from(vec![bar_key("  ?         "), bar_span("Toggle this help")]),
         Line::from(vec![
             bar_key("  j/k/\u{2191}/\u{2193} "),

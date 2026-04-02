@@ -17,7 +17,7 @@ use tokio::time::Instant;
 
 use auth::{authenticate, get_endpoint};
 use octavia::{OctaviaClient, OctaviaState};
-use ui::{AppState, build_tree, render};
+use ui::{AppState, build_detail_lines, render};
 
 const DEFAULT_POLL_INTERVAL: u64 = 10;
 
@@ -343,7 +343,7 @@ async fn main() -> Result<()> {
     if app.show_stats {
         octavia_client.set_show_stats(true);
     }
-    app.tree_lines = build_tree(&initial_state, &app);
+    app.rebuild_tree(&initial_state);
     app.last_update = Local::now().format("%H:%M:%S").to_string();
     app.poll_count = 1;
 
@@ -372,18 +372,18 @@ async fn main() -> Result<()> {
                             KeyCode::Esc => {
                                 app.search_mode = false;
                                 app.search_query.clear();
-                                app.tree_lines = build_tree(&prev_state, &app);
+                                app.rebuild_tree(&prev_state);
                             }
                             KeyCode::Enter => {
                                 app.search_mode = false;
                             }
                             KeyCode::Backspace => {
                                 app.search_query.pop();
-                                app.tree_lines = build_tree(&prev_state, &app);
+                                app.rebuild_tree(&prev_state);
                             }
                             KeyCode::Char(ch) => {
                                 app.search_query.push(ch);
-                                app.tree_lines = build_tree(&prev_state, &app);
+                                app.rebuild_tree(&prev_state);
                             }
                             _ => {}
                         }
@@ -391,33 +391,78 @@ async fn main() -> Result<()> {
                     }
 
                     match key.code {
-                        KeyCode::Char('q') | KeyCode::Esc => {
+                        KeyCode::Char('q') => {
                             if app.show_help {
                                 app.show_help = false;
+                            } else if app.detail_open {
+                                app.detail_open = false;
                             } else if !app.search_query.is_empty() {
                                 app.search_query.clear();
-                                app.tree_lines = build_tree(&prev_state, &app);
+                                app.rebuild_tree(&prev_state);
                             } else {
                                 break;
                             }
                         }
+                        KeyCode::Esc => {
+                            if app.detail_open {
+                                app.detail_open = false;
+                            } else if app.show_help {
+                                app.show_help = false;
+                            } else if !app.search_query.is_empty() {
+                                app.search_query.clear();
+                                app.rebuild_tree(&prev_state);
+                            } else {
+                                break;
+                            }
+                        }
+                        KeyCode::Enter => {
+                            if let Some(resource) = app.selected_resource().cloned() {
+                                app.detail_lines = build_detail_lines(&resource, &prev_state);
+                                app.detail_scroll = 0;
+                                app.detail_open = true;
+                            }
+                        }
                         KeyCode::Up | KeyCode::Char('k') => {
-                            app.scroll_offset = app.scroll_offset.saturating_sub(1);
+                            app.move_selection_up();
+                            if app.detail_open {
+                                if let Some(resource) = app.selected_resource().cloned() {
+                                    app.detail_lines = build_detail_lines(&resource, &prev_state);
+                                    app.detail_scroll = 0;
+                                }
+                            }
                         }
                         KeyCode::Down | KeyCode::Char('j') => {
-                            app.scroll_offset = app.scroll_offset.saturating_add(1);
+                            app.move_selection_down();
+                            if app.detail_open {
+                                if let Some(resource) = app.selected_resource().cloned() {
+                                    app.detail_lines = build_detail_lines(&resource, &prev_state);
+                                    app.detail_scroll = 0;
+                                }
+                            }
                         }
                         KeyCode::PageUp => {
-                            app.scroll_offset = app.scroll_offset.saturating_sub(20);
+                            if app.detail_open {
+                                app.detail_scroll = app.detail_scroll.saturating_sub(20);
+                            } else {
+                                app.scroll_offset = app.scroll_offset.saturating_sub(20);
+                                app.selected_line = app.selected_line.saturating_sub(20);
+                            }
                         }
                         KeyCode::PageDown => {
-                            app.scroll_offset = app.scroll_offset.saturating_add(20);
+                            if app.detail_open {
+                                app.detail_scroll = app.detail_scroll.saturating_add(20);
+                            } else {
+                                app.scroll_offset = app.scroll_offset.saturating_add(20);
+                                app.selected_line = (app.selected_line + 20).min(app.tree_lines.len().saturating_sub(1));
+                            }
                         }
                         KeyCode::Home => {
                             app.scroll_offset = 0;
+                            app.selected_line = 0;
                         }
                         KeyCode::End => {
                             app.scroll_offset = u16::MAX;
+                            app.selected_line = app.tree_lines.len().saturating_sub(1);
                         }
                         KeyCode::Char('r') => {
                             last_poll = Instant::now() - poll_interval;
@@ -444,7 +489,7 @@ async fn main() -> Result<()> {
                         }
                         KeyCode::Char('f') => {
                             app.status_filter = app.status_filter.next();
-                            app.tree_lines = build_tree(&prev_state, &app);
+                            app.rebuild_tree(&prev_state);
                         }
                         KeyCode::Char('c') => {
                             // Toggle collapse all
@@ -455,7 +500,7 @@ async fn main() -> Result<()> {
                             } else {
                                 app.collapsed_lbs.clear();
                             }
-                            app.tree_lines = build_tree(&prev_state, &app);
+                            app.rebuild_tree(&prev_state);
                         }
                         KeyCode::Char(' ') => {
                             // Toggle collapse for LB at current scroll position
@@ -465,7 +510,7 @@ async fn main() -> Result<()> {
                                 } else {
                                     app.collapsed_lbs.insert(lb_id);
                                 }
-                                app.tree_lines = build_tree(&prev_state, &app);
+                                app.rebuild_tree(&prev_state);
                             }
                         }
                         KeyCode::Char('e') => {
@@ -480,7 +525,7 @@ async fn main() -> Result<()> {
                         }
                         KeyCode::Char('Q') => {
                             app.show_quota = !app.show_quota;
-                            app.tree_lines = build_tree(&prev_state, &app);
+                            app.rebuild_tree(&prev_state);
                         }
                         _ => {}
                     }
@@ -508,7 +553,7 @@ async fn main() -> Result<()> {
             match octavia_client.fetch_all().await {
                 Ok(new_state) => {
                     let changes = detect_changes(&prev_state, &new_state);
-                    app.tree_lines = build_tree(&new_state, &app);
+                    app.rebuild_tree(&new_state);
                     app.last_update = Local::now().format("%H:%M:%S").to_string();
                     app.poll_count += 1;
                     app.error = None;
